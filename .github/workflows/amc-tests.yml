@@ -1,0 +1,117 @@
+name: AMC Bridge tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prototype:
+    name: Prototype logic and receipt verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Run prototype regression tests
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/amc-tests.cjs" <<'NODE'
+          const assert = require('node:assert/strict');
+          const { readFileSync } = require('node:fs');
+          const { webcrypto } = require('node:crypto');
+          const { test } = require('node:test');
+          const { runInNewContext } = require('node:vm');
+
+          // Load the actual scripts shipped in the static demo.
+          const html = readFileSync('index.html', 'utf8');
+          const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+          assert.equal(scripts.length, 2);
+          new (require('node:vm').Script)(scripts[1][1]);
+          const context = { TextEncoder, module: { exports: {} } };
+          runInNewContext(scripts[0][1], context);
+          const bridge = context.module.exports;
+
+          const topics = [{ id: 'water', keywords: ['eau', 'الماء', 'ⴰⵎⴰⵏ'] }];
+          const article = (id, lang, retrieval, price = 0, training = 'deny') => ({
+            id, lang, topic: 'water', title: id, publisher: 'demo-publisher',
+            tags: [], policy: { retrieval, price, training, version: 1 },
+          });
+          const catalogue = [
+            article('a-free', 'fr', 'free'),
+            article('b-paid', 'ar', 'paid', 125),
+            article('c-denied', 'zgh', 'deny', 0, 'allow'),
+          ];
+
+          test('Retrieval and training permissions are evaluated independently', () => {
+            assert.equal(bridge.authorize(catalogue[2]).allowed, false);
+            assert.equal(bridge.authorize(catalogue[2], 'training').allowed, true);
+            assert.equal(bridge.authorize(catalogue[0], 'training').allowed, false);
+            assert.equal(bridge.authorize(article('invalid', 'fr', 'paid')).allowed, false);
+          });
+
+          test('French, Arabic and Tamazight queries respect the language filter', () => {
+            for (const [query, lang, id] of [
+              ['EAU', 'fr', 'a-free'], ['الماء', 'ar', 'b-paid'], ['ⴰⵎⴰⵏ', 'zgh', 'c-denied'],
+            ]) {
+              const results = bridge.rank(catalogue, query, topics, lang);
+              assert.deepEqual(Array.from(results, item => item.article.id), [id]);
+            }
+          });
+
+          test('A request excludes prohibited content and respects its budget', () => {
+            const exact = bridge.plan(catalogue, 'eau', topics, 'all', 125);
+            assert.deepEqual(Array.from(exact.selected, item => item.article.id), ['a-free', 'b-paid']);
+            assert.equal(exact.total, 125);
+            assert.equal(exact.excluded.find(item => item.id === 'c-denied').reason, 'Retrieval prohibited');
+            const short = bridge.plan(catalogue, 'eau', topics, 'all', 124);
+            assert.equal(short.total, 0);
+            assert.equal(short.excluded.find(item => item.id === 'b-paid').reason, 'Over budget');
+          });
+
+          test('The source limit excludes additional eligible results', () => {
+            const result = bridge.plan(catalogue, 'eau', topics, 'all', 125, 1);
+            assert.equal(result.selected.length, 1);
+            assert.equal(result.excluded.find(item => item.id === 'b-paid').reason, 'Source limit');
+          });
+
+          test('Simulated revenue allocation reconciles all cents', () => {
+            const totals = bridge.totals([{ payload: { publisher: 'demo-publisher', price: 125 } }]);
+            assert.equal(totals.gross, 125);
+            assert.equal(totals.rights, 107);
+            assert.equal(totals.service, 12);
+            assert.equal(totals.community, 6);
+            assert.equal(totals.rights + totals.service + totals.community, totals.gross);
+          });
+
+          test('A signed receipt verifies and rejects changed or malformed data', async () => {
+            const keys = await bridge.createKeys(webcrypto);
+            const payload = { article: 'b-paid', publisher: 'demo-publisher', price: 125 };
+            const receipt = await bridge.sign(payload, keys, webcrypto);
+            assert.equal(await bridge.verify(receipt, webcrypto), true);
+            assert.equal(await bridge.verify({ ...receipt, payload: { ...payload, price: 126 } }, webcrypto), false);
+            assert.equal(await bridge.verify({ ...receipt, signature: 'invalid' }, webcrypto), false);
+          });
+          NODE
+          node --test --test-reporter=tap "$RUNNER_TEMP/amc-tests.cjs" | tee test-results.tap
+      - name: Publish test results in the run summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f test-results.tap ]]; then
+            {
+              echo '## AMC Bridge prototype tests'
+              echo 'These tests exercise the logic embedded in index.html with synthetic articles and Node Web Crypto.'
+              echo
+              echo '~~~text'
+              cat test-results.tap
+              echo '~~~'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
