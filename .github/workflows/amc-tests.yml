@@ -28,15 +28,16 @@ jobs:
           const { readFileSync } = require('node:fs');
           const { webcrypto } = require('node:crypto');
           const { test } = require('node:test');
-          const { runInNewContext } = require('node:vm');
+          const { Script, runInNewContext } = require('node:vm');
 
           // Load the actual scripts shipped in the static demo.
           const html = readFileSync('index.html', 'utf8');
           const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-          assert.equal(scripts.length, 2);
-          new (require('node:vm').Script)(scripts[1][1]);
+          const core = scripts.find(([, source]) => source.includes('module.exports=api'));
+          assert.ok(core, 'AMC Bridge core script should export its API');
+          for (const [, source] of scripts) new Script(source);
           const context = { TextEncoder, module: { exports: {} } };
-          runInNewContext(scripts[0][1], context);
+          runInNewContext(core[1], context);
           const bridge = context.module.exports;
 
           const topics = [{ id: 'water', keywords: ['eau', 'الماء', 'ⴰⵎⴰⵏ'] }];
